@@ -1,0 +1,725 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AK Library Management</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
+<script>
+const _cw=console.warn;
+console.warn=(...a)=>{if(String(a[0]).includes('Babel'))return;_cw(...a);};
+</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<style>
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .spin{animation:spin 1s linear infinite;display:inline-block}
+  @keyframes pulse{0%,100%{opacity:.4}50%{opacity:1}}
+  .pulse{animation:pulse 1.5s ease-in-out infinite}
+</style>
+</head>
+<body class="bg-gradient-to-br from-blue-50 to-indigo-100 min-h-screen">
+<div id="root"></div>
+<script type="text/babel" data-presets="react">
+const {useState,useEffect,useCallback,useRef}=React;
+
+// ── Google Apps Script backend (same GAS as worklog) ──
+const GAS_URL="https://script.google.com/macros/s/AKfycbyWWiJlQFQsT_7PY4njK5vkpzG0YT_pHqN1_mIAQ8-o3vTLREMmErDgGb4zg0kouxpJ/exec";
+
+const db={
+  get:async k=>{
+    try{
+      const r=await fetch(`${GAS_URL}?key=${encodeURIComponent(k)}`);
+      const j=await r.json();
+      return j.ok?j.value:null;
+    }catch(e){console.error("db.get:",e);return null;}
+  },
+  set:async(k,v)=>{
+    try{
+      await fetch(GAS_URL,{method:"POST",body:JSON.stringify({key:k,value:v})});
+    }catch(e){console.error("db.set:",e);}
+  }
+};
+
+const DEFAULT_CATS=["Personal Development","Holistic Health","Spirituality & Meditation","Energy Healing","Mindfulness","Yoga & Movement","Nutrition & Wellness","Traditional Medicine","Psychology & Mind-Body","Other"];
+const DEFAULT_ABBR={"Personal Development":"PD","Holistic Health":"HH","Spirituality & Meditation":"SM","Energy Healing":"EH","Mindfulness":"MF","Yoga & Movement":"YM","Nutrition & Wellness":"NW","Traditional Medicine":"TM","Psychology & Mind-Body":"PM","Other":"OT"};
+
+// ── SyncBar ──
+function SyncBar({status}){
+  if(!status)return null;
+  const cfg={syncing:["#fffbeb","#a16207","⟳ กำลัง sync..."],ok:["#dcfce7","#166534","✓ Sync สำเร็จ"],error:["#fef2f2","#dc2626","✗ Sync ล้มเหลว"]};
+  const[bg,fg,msg]=cfg[status]||cfg.ok;
+  return <div style={{position:"fixed",bottom:16,right:16,zIndex:999,background:bg,color:fg,padding:"6px 14px",borderRadius:20,fontSize:12,fontWeight:600,boxShadow:"0 2px 10px rgba(0,0,0,.15)",border:`1px solid ${fg}33`}}>{msg}</div>;
+}
+
+// ── Dialog ──
+function Dialog({type,message,onConfirm,onCancel}){
+  return <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-[100] p-4">
+    <div className="bg-white rounded-xl shadow-2xl max-w-sm w-full p-6">
+      <p className="text-gray-700 text-sm whitespace-pre-line mb-4">{message}</p>
+      <div className="flex gap-3 justify-end">
+        {type==="confirm"&&<button onClick={onCancel} className="px-4 py-2 border border-gray-300 text-gray-600 rounded-lg text-sm">ยกเลิก</button>}
+        <button onClick={onConfirm} className={`px-4 py-2 text-white rounded-lg text-sm ${type==="confirm"?"bg-red-600":"bg-blue-600"}`}>{type==="confirm"?"ยืนยัน":"ตกลง"}</button>
+      </div>
+    </div>
+  </div>;
+}
+
+function InputField({label,required,...props}){
+  return <div>
+    <label className="block text-sm font-medium text-gray-700 mb-1">{label}{required&&" *"}</label>
+    <input {...props} className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 text-sm"/>
+  </div>;
+}
+
+function App(){
+  const[books,setBooks]=useState([]);
+  const[borrows,setBorrows]=useState([]);
+  const[cats,setCats]=useState([]);
+  const[abbrs,setAbbrs]=useState({});
+  const[loaded,setLoaded]=useState(false);
+  const[loadMsg,setLoadMsg]=useState("กำลังโหลดข้อมูล...");
+  const[initError,setInitError]=useState(null);
+  const[syncStatus,setSyncStatus]=useState(null);
+
+  const[tab,setTab]=useState("books");
+  const[viewMode,setViewMode]=useState("table");
+  const[search,setSearch]=useState("");
+  const[filterCat,setFilterCat]=useState("");
+  const[sortField,setSortField]=useState("addedDate");
+  const[sortDir,setSortDir]=useState("desc");
+  const[borrowStatusFilter,setBorrowStatusFilter]=useState("all");
+  const[borrowReturnFrom,setBorrowReturnFrom]=useState("");
+  const[borrowReturnTo,setBorrowReturnTo]=useState("");
+  const[borrowSortField,setBorrowSortField]=useState("borrowDate");
+  const[borrowSortDir,setBorrowSortDir]=useState("desc");
+
+  const[modal,setModal]=useState(null);
+  const[editTarget,setEditTarget]=useState(null);
+  const[dialog,setDialog]=useState(null);
+  const[loading,setLoading]=useState(false);
+
+  const emptyBook={title:"",author:"",category:"",isbn:"",publisher:"",year:"",quantity:1,location:"",notBorrowable:false};
+  const emptyBorrow={borrowerName:"",borrowerPhone:"",borrowerEmail:"",borrowDate:new Date().toISOString().split("T")[0],returnDate:""};
+  const emptyCat={name:"",abbreviation:""};
+
+  const[bookForm,setBookForm]=useState(emptyBook);
+  const[borrowForm,setBorrowForm]=useState(emptyBorrow);
+  const[catForm,setCatForm]=useState(emptyCat);
+  const[importText,setImportText]=useState("");
+  const[importError,setImportError]=useState("");
+
+  const syncRef=useRef();
+  const showSync=st=>{setSyncStatus(st);clearTimeout(syncRef.current);if(st!=="syncing")syncRef.current=setTimeout(()=>setSyncStatus(null),2500);};
+
+  const showAlert=msg=>new Promise(res=>setDialog({type:"alert",message:msg,onConfirm:()=>{setDialog(null);res();}}));
+  const showConfirm=msg=>new Promise(res=>setDialog({type:"confirm",message:msg,onConfirm:()=>{setDialog(null);res(true);},onCancel:()=>{setDialog(null);res(false);}}));
+
+  // ── Load all data from GAS ──
+  useEffect(()=>{(async()=>{
+    try{
+      setLoadMsg("โหลดข้อมูลหนังสือ...");
+      const b=await db.get("lib_books");
+      setLoadMsg("โหลดข้อมูลการยืม...");
+      const br=await db.get("lib_borrows");
+      setLoadMsg("โหลดหมวดหมู่...");
+      const c=await db.get("lib_cats");
+
+      const initBooks=b||[];
+      const initBorrows=br||[];
+      const initCats=c||{categories:DEFAULT_CATS,abbreviations:DEFAULT_ABBR};
+
+      if(!b)await db.set("lib_books",initBooks);
+      if(!br)await db.set("lib_borrows",initBorrows);
+      if(!c)await db.set("lib_cats",initCats);
+
+      setBooks(initBooks);
+      setBorrows(initBorrows);
+      setCats(initCats.categories||DEFAULT_CATS);
+      setAbbrs(initCats.abbreviations||DEFAULT_ABBR);
+      setLoaded(true);
+    }catch(e){
+      setInitError("เชื่อมต่อ Google Apps Script ไม่ได้: "+e.message);
+      setLoaded(true);
+    }
+  })();},[]);
+
+  // ── Auto-refresh every 30s ──
+  useEffect(()=>{
+    if(!loaded||initError)return;
+    const iv=setInterval(async()=>{
+      try{
+        const[b,br,c]=await Promise.all([db.get("lib_books"),db.get("lib_borrows"),db.get("lib_cats")]);
+        if(b)setBooks(b);
+        if(br)setBorrows(br);
+        if(c){setCats(c.categories||DEFAULT_CATS);setAbbrs(c.abbreviations||DEFAULT_ABBR);}
+      }catch{}
+    },30000);
+    return()=>clearInterval(iv);
+  },[loaded,initError]);
+
+  // ── Save helpers ──
+  const saveBooks=useCallback(async data=>{setBooks(data);showSync("syncing");try{await db.set("lib_books",data);showSync("ok");}catch{showSync("error");}}, []);
+  const saveBorrows=useCallback(async data=>{setBorrows(data);showSync("syncing");try{await db.set("lib_borrows",data);showSync("ok");}catch{showSync("error");}}, []);
+  const saveCats=useCallback(async(newCats,newAbbrs)=>{setCats(newCats);setAbbrs(newAbbrs);showSync("syncing");try{await db.set("lib_cats",{categories:newCats,abbreviations:newAbbrs});showSync("ok");}catch{showSync("error");}}, []);
+
+  const genCallNumber=useCallback((category,author,year,location,existingBooks,excludeId)=>{
+    const catCode=abbrs[category]||"OT";
+    const locCode=(location||"").replace(/\s+/g,"");
+    const authCode=(author||"").substring(0,3).toUpperCase().replace(/[^A-Z]/g,"X");
+    const yr=year||new Date().getFullYear();
+    const base=`${catCode}${locCode}/${authCode}${yr}`;
+    const used=(existingBooks||books).filter(b=>excludeId?b.id!==excludeId:true).map(b=>b.callNumber);
+    if(!used.includes(base))return base;
+    let s=2;while(used.includes(`${base}-${s}`))s++;
+    return`${base}-${s}`;
+  },[abbrs,books]);
+
+  // ── Export/Import ──
+  const handleExport=()=>{
+    const data={version:"1.0",exportedAt:new Date().toISOString(),books,borrowRecords:borrows,categories:cats,categoryAbbreviations:abbrs};
+    const blob=new Blob([JSON.stringify(data,null,2)],{type:"application/json"});
+    const url=URL.createObjectURL(blob);
+    const a=document.createElement("a");a.href=url;a.download=`ak-library-${new Date().toISOString().split("T")[0]}.json`;
+    document.body.appendChild(a);a.click();document.body.removeChild(a);URL.revokeObjectURL(url);
+  };
+  const handleImportFile=e=>{const file=e.target.files[0];if(!file)return;const r=new FileReader();r.onload=ev=>{setImportText(ev.target.result);setImportError("");};r.readAsText(file);};
+  const handleImport=async()=>{
+    setImportError("");
+    let data;
+    try{data=JSON.parse(importText);}catch(e){setImportError("อ่านไฟล์ไม่ได้: "+e.message);return;}
+    if(!data.books||!data.categories||!data.categoryAbbreviations){setImportError("ไฟล์ไม่ถูกต้อง");return;}
+    const ok=await showConfirm(`ยืนยันการ Import?\nหนังสือ: ${data.books.length} เล่ม\nหมวดหมู่: ${data.categories.length} หมวด\n\nข้อมูลปัจจุบันจะถูกแทนที่ทั้งหมด`);
+    if(!ok)return;
+    await saveBooks(data.books);
+    await saveBorrows(data.borrowRecords||[]);
+    await saveCats(data.categories,data.categoryAbbreviations);
+    setModal(null);setImportText("");
+    await showAlert("Import สำเร็จ!");
+  };
+
+  // ── Book handlers ──
+  const handleAddBook=async()=>{
+    if(!bookForm.title||!bookForm.author||!bookForm.category){await showAlert("กรุณากรอกข้อมูลที่จำเป็น");return;}
+    setLoading(true);
+    const qty=parseInt(bookForm.quantity)||1;
+    const callNumber=genCallNumber(bookForm.category,bookForm.author,bookForm.year,bookForm.location,books,null);
+    await saveBooks([...books,{id:Date.now().toString(),...bookForm,quantity:qty,available:qty,borrowed:0,callNumber,addedDate:new Date().toISOString()}]);
+    setModal(null);setBookForm(emptyBook);setLoading(false);
+  };
+  const handleEditBook=async()=>{
+    if(!bookForm.title||!bookForm.author||!bookForm.category||!editTarget){await showAlert("กรุณากรอกข้อมูลที่จำเป็น");return;}
+    setLoading(true);
+    const newQty=parseInt(bookForm.quantity)||1;
+    const callNumber=genCallNumber(bookForm.category,bookForm.author,bookForm.year,bookForm.location,books,editTarget.id);
+    await saveBooks(books.map(b=>b.id===editTarget.id?{...b,...bookForm,quantity:newQty,available:Math.max(0,b.available+(newQty-editTarget.quantity)),callNumber}:b));
+    setModal(null);setEditTarget(null);setBookForm(emptyBook);setLoading(false);
+  };
+  const handleDeleteBook=async id=>{
+    const book=books.find(b=>b.id===id);
+    if(book.borrowed>0){await showAlert(`ไม่สามารถลบได้ มีการยืมอยู่ ${book.borrowed} เล่ม`);return;}
+    const ok=await showConfirm(`ลบหนังสือ "${book.title}"?`);
+    if(!ok)return;
+    await saveBooks(books.filter(b=>b.id!==id));
+  };
+
+  // ── Borrow handlers ──
+  const handleBorrow=async()=>{
+    if(!borrowForm.borrowerName||!borrowForm.borrowerPhone||!borrowForm.returnDate){await showAlert("กรุณากรอกข้อมูลที่จำเป็น");return;}
+    await saveBooks(books.map(b=>b.id===editTarget.id?{...b,available:b.available-1,borrowed:b.borrowed+1}:b));
+    await saveBorrows([...borrows,{id:Date.now().toString(),bookId:editTarget.id,bookTitle:editTarget.title,...borrowForm,status:"borrowed"}]);
+    setModal(null);setBorrowForm(emptyBorrow);setEditTarget(null);
+  };
+  const handleReturn=async id=>{
+    const rec=borrows.find(b=>b.id===id);
+    await saveBorrows(borrows.map(b=>b.id===id?{...b,status:"returned",actualReturnDate:new Date().toISOString().split("T")[0]}:b));
+    await saveBooks(books.map(b=>b.id===rec.bookId?{...b,available:b.available+1,borrowed:b.borrowed-1}:b));
+  };
+  const handleEditBorrow=async()=>{
+    if(!borrowForm.borrowerName||!borrowForm.borrowerPhone||!borrowForm.returnDate||!editTarget){await showAlert("กรุณากรอกข้อมูลที่จำเป็น");return;}
+    setLoading(true);
+    await saveBorrows(borrows.map(b=>b.id===editTarget.id?{...b,...borrowForm}:b));
+    setModal(null);setEditTarget(null);setBorrowForm(emptyBorrow);setLoading(false);
+  };
+  const handleDeleteBorrow=async id=>{
+    const rec=borrows.find(b=>b.id===id);
+    if(rec.status==="borrowed"){
+      const ok=await showConfirm(`ลบรายการยืม?\nหนังสือ: ${rec.bookTitle}\nผู้ยืม: ${rec.borrowerName}\n\nระบบจะคืนหนังสือกลับอัตโนมัติ`);
+      if(!ok)return;
+      await saveBooks(books.map(b=>b.id===rec.bookId?{...b,available:b.available+1,borrowed:b.borrowed-1}:b));
+    }else{
+      const ok=await showConfirm(`ลบรายการ?\nหนังสือ: ${rec.bookTitle}`);
+      if(!ok)return;
+    }
+    await saveBorrows(borrows.filter(b=>b.id!==id));
+  };
+
+  // ── Category handlers ──
+  const handleAddCat=async()=>{
+    if(!catForm.name||!catForm.abbreviation){await showAlert("กรุณากรอกข้อมูลที่จำเป็น");return;}
+    if(cats.includes(catForm.name)){await showAlert("หมวดหมู่นี้มีอยู่แล้ว");return;}
+    await saveCats([...cats,catForm.name],{...abbrs,[catForm.name]:catForm.abbreviation});
+    setModal(null);setCatForm(emptyCat);
+  };
+  const handleEditCat=async()=>{
+    if(!catForm.name||!catForm.abbreviation||!editTarget){await showAlert("กรุณากรอกข้อมูลที่จำเป็น");return;}
+    const newCats=cats.map(c=>c===editTarget?catForm.name:c);
+    const newAbbrs={...abbrs};
+    if(editTarget!==catForm.name)delete newAbbrs[editTarget];
+    newAbbrs[catForm.name]=catForm.abbreviation;
+    await saveCats(newCats,newAbbrs);
+    if(editTarget!==catForm.name)await saveBooks(books.map(b=>b.category===editTarget?{...b,category:catForm.name}:b));
+    setModal(null);setEditTarget(null);setCatForm(emptyCat);
+  };
+  const handleDeleteCat=async name=>{
+    const count=books.filter(b=>b.category===name).length;
+    if(count>0){await showAlert(`ไม่สามารถลบได้ มีหนังสือ ${count} เล่มในหมวดนี้`);return;}
+    const ok=await showConfirm(`ลบหมวดหมู่ "${name}"?`);
+    if(!ok)return;
+    const newAbbrs={...abbrs};delete newAbbrs[name];
+    await saveCats(cats.filter(c=>c!==name),newAbbrs);
+  };
+
+  // ── Sort helpers ──
+  const toggleSort=field=>{if(sortField===field)setSortDir(d=>d==="asc"?"desc":"asc");else{setSortField(field);setSortDir("asc");}};
+  const SortIcon=({field})=>{if(sortField!==field)return<span className="ml-1 text-gray-300">⇅</span>;return<span className="ml-1">{sortDir==="asc"?"↑":"↓"}</span>;};
+  const toggleBorrowSort=field=>{if(borrowSortField===field)setBorrowSortDir(d=>d==="asc"?"desc":"asc");else{setBorrowSortField(field);setBorrowSortDir("asc");}};
+  const BorrowSortIcon=({field})=>{if(borrowSortField!==field)return<span className="ml-1 text-gray-300">⇅</span>;return<span className="ml-1">{borrowSortDir==="asc"?"↑":"↓"}</span>;};
+
+  const isOverdue=(d,s)=>s!=="returned"&&new Date(d)<new Date();
+
+  const filteredBooks=books.filter(b=>{
+    const q=search.toLowerCase();
+    return(b.title.toLowerCase().includes(q)||b.author.toLowerCase().includes(q)||(b.callNumber||"").toLowerCase().includes(q))&&(!filterCat||b.category===filterCat);
+  }).sort((a,b)=>{
+    if(sortField==="addedDate"){const tA=a.addedDate?new Date(a.addedDate).getTime():NaN;const tB=b.addedDate?new Date(b.addedDate).getTime():NaN;const diff=(!isNaN(tA)&&!isNaN(tB)&&tA!==tB)?tA-tB:Number(a.id)-Number(b.id);return sortDir==="asc"?diff:-diff;}
+    let vA=a[sortField]??"",vB=b[sortField]??"";
+    if(sortField==="available"||sortField==="quantity"){vA=Number(vA);vB=Number(vB);}else{vA=vA.toString().toLowerCase();vB=vB.toString().toLowerCase();}
+    return vA<vB?(sortDir==="asc"?-1:1):vA>vB?(sortDir==="asc"?1:-1):0;
+  });
+
+  const filteredBorrows=borrows.filter(b=>{
+    const q=search.toLowerCase();
+    return(b.bookTitle.toLowerCase().includes(q)||b.borrowerName.toLowerCase().includes(q))&&
+      (borrowStatusFilter==="all"||b.status===borrowStatusFilter||(borrowStatusFilter==="overdue"&&isOverdue(b.returnDate,b.status)))&&
+      (!borrowReturnFrom||b.returnDate>=borrowReturnFrom)&&(!borrowReturnTo||b.returnDate<=borrowReturnTo);
+  }).sort((a,b)=>{
+    let vA=(a[borrowSortField]||"").toString().toLowerCase(),vB=(b[borrowSortField]||"").toString().toLowerCase();
+    return vA<vB?(borrowSortDir==="asc"?-1:1):vA>vB?(borrowSortDir==="asc"?1:-1):0;
+  });
+
+  const exportBorrowsCSV=()=>{
+    const headers=["ชื่อหนังสือ","ผู้ยืม","เบอร์โทร","อีเมล","วันที่ยืม","วันที่ต้องคืน","วันที่คืนจริง","สถานะ","เกินกำหนด"];
+    const rows=filteredBorrows.map(r=>[r.bookTitle,r.borrowerName,r.borrowerPhone,r.borrowerEmail||"",r.borrowDate,r.returnDate,r.actualReturnDate||"",r.status==="borrowed"?"กำลังยืม":"คืนแล้ว",isOverdue(r.returnDate,r.status)?"เกินกำหนด":""]);
+    const csv=[headers,...rows].map(r=>r.map(c=>`"${String(c).replace(/"/g,'""')}"`).join(",")).join("\n");
+    const blob=new Blob(["\uFEFF"+csv],{type:"text/csv;charset=utf-8;"});
+    const url=URL.createObjectURL(blob);const a=document.createElement("a");a.href=url;a.download=`borrow-records-${new Date().toISOString().split("T")[0]}.csv`;document.body.appendChild(a);a.click();document.body.removeChild(a);URL.revokeObjectURL(url);
+  };
+
+  // ── BorrowBtn ──
+  const BorrowBtn=({book,size="sm"})=>{
+    const base=size==="lg"?"px-3 py-1 text-sm rounded":"px-2 py-1 text-xs rounded";
+    if(book.notBorrowable)return<span className={`${base} bg-gray-100 text-gray-400 border border-gray-200 cursor-not-allowed inline-flex items-center gap-1`}>🚫 ห้ามยืม</span>;
+    if(book.available>0)return<button onClick={()=>{setEditTarget(book);setBorrowForm(emptyBorrow);setModal("borrow");}} className={`${base} bg-green-600 text-white hover:bg-green-700`}>ยืม</button>;
+    return<span className={`${base} bg-red-100 text-red-600`}>ไม่ว่าง</span>;
+  };
+
+  // ── Loading / Error screens ──
+  if(!loaded)return(
+    <div className="flex flex-col items-center justify-center min-h-screen gap-4">
+      <div className="w-12 h-12 bg-blue-100 rounded-xl flex items-center justify-center text-2xl font-black text-blue-600">AK</div>
+      <div className="text-lg font-bold text-gray-800">AK Library Management</div>
+      <div className="text-gray-500 text-sm">{loadMsg}</div>
+      <div className="w-48 h-1.5 bg-gray-200 rounded-full overflow-hidden">
+        <div className="h-full bg-blue-600 rounded-full pulse w-3/5"/>
+      </div>
+    </div>
+  );
+
+  if(initError)return(
+    <div className="flex flex-col items-center justify-center min-h-screen gap-4 p-6">
+      <div className="text-4xl">⚠️</div>
+      <div className="text-lg font-bold text-red-600">เชื่อมต่อไม่สำเร็จ</div>
+      <div className="text-sm text-gray-600 text-center max-w-md">{initError}</div>
+      <button onClick={()=>window.location.reload()} className="px-4 py-2 bg-blue-600 text-white rounded-lg">ลองใหม่</button>
+    </div>
+  );
+
+  return(
+    <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 p-4 md:p-6">
+      {dialog&&<Dialog type={dialog.type} message={dialog.message} onConfirm={dialog.onConfirm} onCancel={dialog.onCancel}/>}
+      <SyncBar status={syncStatus}/>
+      <div className="max-w-7xl mx-auto space-y-6">
+
+        {/* Header */}
+        <div className="bg-white rounded-2xl shadow-xl p-6 md:p-8">
+          <div className="flex items-center justify-between mb-6">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 bg-blue-100 rounded-xl flex items-center justify-center text-blue-600">📚</div>
+              <div><h1 className="text-2xl md:text-3xl font-bold text-gray-800">ระบบห้องสมุด</h1><p className="text-gray-500 text-sm">AK Wellness Center</p></div>
+            </div>
+            <button onClick={()=>{setImportText("");setImportError("");setModal("importExport");}} className="px-4 py-2 border border-gray-300 text-gray-600 rounded-lg hover:bg-gray-50 text-sm">Import / Export</button>
+          </div>
+          <div className="flex gap-2 md:gap-4 border-b mb-6 overflow-x-auto">
+            {[["books","📚 คลังหนังสือ"],["borrows","👤 ยืม-คืน"],["categories","📁 หมวดหมู่"]].map(([t,l])=>(
+              <button key={t} onClick={()=>setTab(t)} className={`px-4 py-3 font-medium whitespace-nowrap transition-colors ${tab===t?"text-blue-600 border-b-2 border-blue-600":"text-gray-500 hover:text-gray-700"}`}>{l}</button>
+            ))}
+          </div>
+          <div className="flex gap-3 flex-wrap">
+            <div className="flex-1 min-w-48 relative">
+              <span className="absolute left-3 top-3 text-gray-400">🔍</span>
+              <input type="text" placeholder="ค้นหา..." value={search} onChange={e=>setSearch(e.target.value)} className="w-full pl-9 pr-4 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 text-sm"/>
+            </div>
+            {tab==="books"&&<select value={filterCat} onChange={e=>setFilterCat(e.target.value)} className="px-4 py-2.5 border border-gray-300 rounded-lg text-sm">
+              <option value="">ทุกหมวดหมู่</option>{cats.map(c=><option key={c} value={c}>{c}</option>)}
+            </select>}
+          </div>
+        </div>
+
+        {/* Books Tab */}
+        {tab==="books"&&(
+          <div className="bg-white rounded-xl shadow-lg p-6">
+            <div className="flex justify-between items-center mb-6 flex-wrap gap-3">
+              <div><h2 className="text-xl font-bold text-gray-800">คลังหนังสือ</h2><p className="text-sm text-gray-500">{filteredBooks.length} เล่ม</p></div>
+              <div className="flex gap-3 items-center flex-wrap">
+                <div className="flex items-center gap-2">
+                  <label className="text-sm text-gray-600">เรียงตาม:</label>
+                  <select value={sortField} onChange={e=>setSortField(e.target.value)} className="px-3 py-2 border border-gray-300 rounded-lg text-sm">
+                    <option value="addedDate">วันที่เพิ่ม</option><option value="title">ชื่อหนังสือ</option><option value="author">ผู้แต่ง</option><option value="category">หมวดหมู่</option><option value="callNumber">เลขเรียก</option><option value="available">จำนวนว่าง</option>
+                  </select>
+                  <button onClick={()=>setSortDir(d=>d==="asc"?"desc":"asc")} className="px-3 py-2 border border-gray-300 rounded-lg text-sm hover:bg-gray-50">{sortDir==="asc"?"↑ น้อย→มาก":"↓ มาก→น้อย"}</button>
+                </div>
+                <div className="flex bg-gray-100 rounded-lg p-1">
+                  <button onClick={()=>setViewMode("grid")} className={`px-3 py-2 rounded-md text-sm flex items-center gap-1 ${viewMode==="grid"?"bg-white text-blue-600 shadow-sm":"text-gray-600"}`}>⊞ การ์ด</button>
+                  <button onClick={()=>setViewMode("table")} className={`px-3 py-2 rounded-md text-sm flex items-center gap-1 ${viewMode==="table"?"bg-white text-blue-600 shadow-sm":"text-gray-600"}`}>☰ ตาราง</button>
+                </div>
+                <button onClick={()=>{setBookForm(emptyBook);setModal("addBook");}} className="bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700 flex items-center gap-2 text-sm">+ เพิ่มหนังสือ</button>
+              </div>
+            </div>
+
+            {filteredBooks.length===0?<div className="text-center py-12 text-gray-500">ไม่พบหนังสือ</div>
+            :viewMode==="grid"?(
+              <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-6">
+                {filteredBooks.map(book=>(
+                  <div key={book.id} className="border rounded-lg overflow-hidden hover:shadow-lg transition-shadow">
+                    <div className="bg-gradient-to-r from-blue-600 to-blue-700 p-4">
+                      <div className="flex justify-between items-start">
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-2 mb-1">
+                            <h3 className="font-bold text-white text-base leading-tight">{book.title}</h3>
+                            {book.notBorrowable&&<span className="shrink-0 px-2 py-0.5 bg-red-500 text-white text-xs rounded-full">🚫</span>}
+                          </div>
+                          <p className="text-blue-100 text-sm">{book.author}</p>
+                        </div>
+                        <div className="flex gap-2 ml-2 shrink-0">
+                          <button onClick={()=>{setEditTarget(book);setBookForm({title:book.title,author:book.author,category:book.category,isbn:book.isbn||"",publisher:book.publisher||"",year:book.year||"",quantity:book.quantity,location:book.location||"",notBorrowable:book.notBorrowable||false});setModal("editBook");}} className="text-white/80 hover:text-white text-sm">✏️</button>
+                          <button onClick={()=>handleDeleteBook(book.id)} className="text-white/80 hover:text-white text-sm">🗑️</button>
+                        </div>
+                      </div>
+                    </div>
+                    <div className="p-4 space-y-2">
+                      <div className="flex flex-wrap gap-2">
+                        <span className="px-2 py-1 bg-blue-100 text-blue-700 rounded text-xs font-medium">{book.category}</span>
+                        {book.callNumber&&<span className="text-xs font-mono text-gray-700 bg-gray-100 px-2 py-1 rounded">{book.callNumber}</span>}
+                      </div>
+                      {book.isbn&&<p className="text-xs text-gray-500">ISBN: {book.isbn}</p>}
+                      {book.publisher&&<p className="text-xs text-gray-600">{book.publisher}{book.year&&` (${book.year})`}</p>}
+                      {book.location&&<p className="text-xs text-gray-500">ตำแหน่ง: {book.location}</p>}
+                      <div className="flex justify-between items-center pt-2">
+                        <span className="text-sm">ว่าง: <span className={book.available>0?"text-green-600 font-medium":"text-red-600 font-medium"}>{book.available}/{book.quantity}</span></span>
+                        <BorrowBtn book={book} size="lg"/>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ):(
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse">
+                  <thead><tr className="bg-gray-50">
+                    {[["callNumber","เลขเรียก"],["title","ชื่อหนังสือ"],["author","ผู้แต่ง"],["category","หมวดหมู่"]].map(([f,l])=>(
+                      <th key={f} onClick={()=>toggleSort(f)} className="px-4 py-3 text-left text-xs font-medium text-gray-700 border-b cursor-pointer hover:bg-gray-100 select-none">{l}<SortIcon field={f}/></th>
+                    ))}
+                    <th className="px-4 py-3 text-left text-xs font-medium text-gray-700 border-b">ตำแหน่ง</th>
+                    <th onClick={()=>toggleSort("available")} className="px-4 py-3 text-left text-xs font-medium text-gray-700 border-b cursor-pointer hover:bg-gray-100 select-none">สถานะ<SortIcon field="available"/></th>
+                    <th className="px-4 py-3 text-left text-xs font-medium text-gray-700 border-b">จัดการ</th>
+                  </tr></thead>
+                  <tbody>{filteredBooks.map(book=>(
+                    <tr key={book.id} className="hover:bg-gray-50 border-b">
+                      <td className="px-4 py-3"><span className="text-xs font-mono bg-gray-100 px-2 py-1 rounded">{book.callNumber||"-"}</span></td>
+                      <td className="px-4 py-3">
+                        <div className="flex items-center gap-2">
+                          <p className="font-medium text-sm">{book.title}</p>
+                          {book.notBorrowable&&<span className="px-1.5 py-0.5 bg-red-100 text-red-600 text-xs rounded border border-red-200 whitespace-nowrap">🚫 ห้ามยืม</span>}
+                        </div>
+                        {book.isbn&&<p className="text-xs text-gray-500">ISBN: {book.isbn}</p>}
+                      </td>
+                      <td className="px-4 py-3 text-sm">{book.author}</td>
+                      <td className="px-4 py-3"><span className="px-2 py-1 bg-blue-100 text-blue-700 rounded text-xs">{book.category}</span></td>
+                      <td className="px-4 py-3 text-sm text-gray-600">{book.location||"-"}</td>
+                      <td className="px-4 py-3">
+                        <span className={`text-sm font-medium ${book.available>0?"text-green-600":"text-red-600"}`}>{book.available}/{book.quantity}</span>
+                        <div className="mt-1"><BorrowBtn book={book} size="sm"/></div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex gap-2">
+                          <button onClick={()=>{setEditTarget(book);setBookForm({title:book.title,author:book.author,category:book.category,isbn:book.isbn||"",publisher:book.publisher||"",year:book.year||"",quantity:book.quantity,location:book.location||"",notBorrowable:book.notBorrowable||false});setModal("editBook");}} className="text-orange-600 hover:text-orange-800 text-sm">✏️</button>
+                          <button onClick={()=>handleDeleteBook(book.id)} className="text-red-600 hover:text-red-800 text-sm">🗑️</button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}</tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Categories Tab */}
+        {tab==="categories"&&(
+          <div className="bg-white rounded-xl shadow-lg p-6">
+            <div className="flex justify-between items-center mb-6">
+              <div><h2 className="text-xl font-bold text-gray-800">จัดการหมวดหมู่</h2><p className="text-sm text-gray-500">{cats.length} หมวดหมู่</p></div>
+              <button onClick={()=>{setCatForm(emptyCat);setEditTarget(null);setModal("addCat");}} className="bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700 text-sm">+ เพิ่มหมวดหมู่</button>
+            </div>
+            <table className="w-full border-collapse">
+              <thead><tr className="bg-gray-50">{["#","ชื่อหมวดหมู่","ตัวย่อ","จำนวนหนังสือ","จัดการ"].map(h=><th key={h} className="px-4 py-3 text-left text-sm font-medium text-gray-700 border-b">{h}</th>)}</tr></thead>
+              <tbody>{cats.map((cat,i)=>(
+                <tr key={cat} className="hover:bg-gray-50 border-b">
+                  <td className="px-4 py-3 text-sm text-gray-500">{i+1}</td>
+                  <td className="px-4 py-3 font-medium text-sm">{cat}</td>
+                  <td className="px-4 py-3"><span className="px-2 py-1 bg-blue-100 text-blue-700 rounded text-xs font-mono">{abbrs[cat]}</span></td>
+                  <td className="px-4 py-3"><span className={`text-sm font-medium ${books.filter(b=>b.category===cat).length>0?"text-green-600":"text-gray-400"}`}>{books.filter(b=>b.category===cat).length} เล่ม</span></td>
+                  <td className="px-4 py-3">
+                    <div className="flex gap-2">
+                      <button onClick={()=>{setEditTarget(cat);setCatForm({name:cat,abbreviation:abbrs[cat]||""});setModal("editCat");}} className="text-orange-600 hover:text-orange-800 text-sm">✏️</button>
+                      <button onClick={()=>handleDeleteCat(cat)} className="text-red-600 hover:text-red-800 text-sm">🗑️</button>
+                    </div>
+                  </td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+        )}
+
+        {/* Borrows Tab */}
+        {tab==="borrows"&&(
+          <div className="bg-white rounded-xl shadow-lg p-6">
+            <div className="flex justify-between items-center mb-4">
+              <div><h2 className="text-xl font-bold text-gray-800">รายการยืม-คืน</h2><p className="text-sm text-gray-500">{filteredBorrows.length} รายการ</p></div>
+              <button onClick={exportBorrowsCSV} className="flex items-center gap-2 px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 text-sm">⬇ Export CSV</button>
+            </div>
+            <div className="flex flex-wrap gap-3 mb-5 p-4 bg-gray-50 rounded-lg border border-gray-200">
+              <div className="flex items-center gap-2">
+                <label className="text-sm font-medium text-gray-600 whitespace-nowrap">สถานะ:</label>
+                <select value={borrowStatusFilter} onChange={e=>setBorrowStatusFilter(e.target.value)} className="px-3 py-2 border border-gray-300 rounded-lg text-sm">
+                  <option value="all">ทั้งหมด</option><option value="borrowed">กำลังยืม</option><option value="returned">คืนแล้ว</option><option value="overdue">เกินกำหนด</option>
+                </select>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <label className="text-sm font-medium text-gray-600 whitespace-nowrap">วันที่ต้องคืน:</label>
+                <input type="date" value={borrowReturnFrom} onChange={e=>setBorrowReturnFrom(e.target.value)} className="px-3 py-2 border border-gray-300 rounded-lg text-sm"/>
+                <span className="text-gray-400 text-sm">ถึง</span>
+                <input type="date" value={borrowReturnTo} onChange={e=>setBorrowReturnTo(e.target.value)} className="px-3 py-2 border border-gray-300 rounded-lg text-sm"/>
+              </div>
+              {(borrowStatusFilter!=="all"||borrowReturnFrom||borrowReturnTo)&&(
+                <button onClick={()=>{setBorrowStatusFilter("all");setBorrowReturnFrom("");setBorrowReturnTo("");}} className="px-3 py-2 text-sm text-red-600 border border-red-200 rounded-lg hover:bg-red-50">ล้างตัวกรอง</button>
+              )}
+            </div>
+            {filteredBorrows.length===0?<div className="text-center py-12 text-gray-500">ไม่พบรายการ</div>
+            :<div className="overflow-x-auto"><table className="w-full border-collapse">
+              <thead><tr className="bg-gray-50">
+                {[["bookTitle","หนังสือ"],["borrowerName","ผู้ยืม"]].map(([f,l])=>(
+                  <th key={f} onClick={()=>toggleBorrowSort(f)} className="px-4 py-3 text-left text-sm font-medium text-gray-700 border-b cursor-pointer hover:bg-gray-100 select-none">{l}<BorrowSortIcon field={f}/></th>
+                ))}
+                <th className="px-4 py-3 text-left text-sm font-medium text-gray-700 border-b">ติดต่อ</th>
+                {[["borrowDate","วันที่ยืม"],["returnDate","วันที่ต้องคืน"]].map(([f,l])=>(
+                  <th key={f} onClick={()=>toggleBorrowSort(f)} className="px-4 py-3 text-left text-sm font-medium text-gray-700 border-b cursor-pointer hover:bg-gray-100 select-none">{l}<BorrowSortIcon field={f}/></th>
+                ))}
+                <th className="px-4 py-3 text-left text-sm font-medium text-gray-700 border-b">สถานะ</th>
+                <th className="px-4 py-3 text-left text-sm font-medium text-gray-700 border-b">จัดการ</th>
+              </tr></thead>
+              <tbody>{filteredBorrows.map(rec=>(
+                <tr key={rec.id} className={`border-b hover:bg-gray-50 ${isOverdue(rec.returnDate,rec.status)?"bg-red-50":""}`}>
+                  <td className="px-4 py-3 font-medium text-sm">{rec.bookTitle}</td>
+                  <td className="px-4 py-3 text-sm">{rec.borrowerName}</td>
+                  <td className="px-4 py-3 text-sm text-gray-600">{rec.borrowerPhone}</td>
+                  <td className="px-4 py-3 text-sm">{new Date(rec.borrowDate).toLocaleDateString("th-TH")}</td>
+                  <td className="px-4 py-3 text-sm"><span className={isOverdue(rec.returnDate,rec.status)?"text-red-600 font-medium":"text-gray-600"}>{new Date(rec.returnDate).toLocaleDateString("th-TH")}{isOverdue(rec.returnDate,rec.status)&&" ⚠️"}</span></td>
+                  <td className="px-4 py-3">{rec.status==="borrowed"?<span className="px-2 py-1 bg-yellow-100 text-yellow-700 rounded-full text-xs">กำลังยืม</span>:<span className="px-2 py-1 bg-green-100 text-green-700 rounded-full text-xs">✓ คืนแล้ว</span>}</td>
+                  <td className="px-4 py-3">
+                    <div className="flex gap-2">
+                      {rec.status==="borrowed"&&<button onClick={()=>handleReturn(rec.id)} className="text-blue-600 hover:text-blue-800 text-sm">↩️</button>}
+                      <button onClick={()=>{setEditTarget(rec);setBorrowForm({borrowerName:rec.borrowerName,borrowerPhone:rec.borrowerPhone,borrowerEmail:rec.borrowerEmail||"",borrowDate:rec.borrowDate,returnDate:rec.returnDate});setModal("editBorrow");}} className="text-orange-600 hover:text-orange-800 text-sm">✏️</button>
+                      <button onClick={()=>handleDeleteBorrow(rec.id)} className="text-red-600 hover:text-red-800 text-sm">🗑️</button>
+                    </div>
+                  </td>
+                </tr>
+              ))}</tbody>
+            </table></div>}
+          </div>
+        )}
+
+        {/* Modal: Import/Export */}
+        {modal==="importExport"&&(
+          <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+            <div className="bg-white rounded-xl shadow-2xl max-w-lg w-full">
+              <div className="bg-gradient-to-r from-indigo-600 to-purple-600 px-6 py-4 rounded-t-xl flex justify-between items-center">
+                <div><h2 className="text-xl font-bold text-white">Import / Export</h2><p className="text-indigo-100 text-sm">สำรองหรือนำเข้าข้อมูล</p></div>
+                <button onClick={()=>setModal(null)} className="text-white/80 hover:text-white text-xl">×</button>
+              </div>
+              <div className="p-6 space-y-4">
+                <div className="border border-green-200 rounded-lg p-4 bg-green-50">
+                  <h3 className="font-semibold text-green-800 mb-1">Export ข้อมูล</h3>
+                  <p className="text-xs text-green-700 mb-3">หนังสือ: {books.length} เล่ม | หมวดหมู่: {cats.length} หมวด | รายการยืม: {borrows.length}</p>
+                  <button onClick={handleExport} className="w-full px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 font-medium text-sm">⬇ ดาวน์โหลด Backup JSON</button>
+                </div>
+                <div className="border border-blue-200 rounded-lg p-4 bg-blue-50">
+                  <h3 className="font-semibold text-blue-800 mb-2">Import ข้อมูล</h3>
+                  <div className="mb-3"><label className="block text-sm font-medium text-blue-800 mb-1">เลือกไฟล์ JSON</label><input type="file" accept=".json" onChange={handleImportFile} className="w-full text-sm text-gray-600 file:mr-3 file:py-1 file:px-3 file:rounded file:border-0 file:bg-blue-600 file:text-white file:cursor-pointer"/></div>
+                  <div className="mb-3"><label className="block text-sm font-medium text-blue-800 mb-1">หรือวาง JSON ที่นี่</label><textarea value={importText} onChange={e=>{setImportText(e.target.value);setImportError("");}} placeholder="วาง JSON content ที่นี่..." rows={4} className="w-full px-3 py-2 border border-blue-300 rounded-lg text-xs font-mono resize-none"/></div>
+                  {importError&&<div className="mb-3 p-2 bg-red-50 border border-red-200 rounded text-sm text-red-700">{importError}</div>}
+                  <div className="mb-3 p-2 bg-yellow-50 border border-yellow-200 rounded text-xs text-yellow-800">การ Import จะแทนที่ข้อมูลทั้งหมดในระบบปัจจุบัน</div>
+                  <button onClick={handleImport} disabled={!importText.trim()} className="w-full px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 font-medium text-sm disabled:opacity-40 disabled:cursor-not-allowed">Import ข้อมูล</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Modal: Add/Edit Book */}
+        {(modal==="addBook"||modal==="editBook")&&(
+          <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+            <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto">
+              <div className={`sticky top-0 ${modal==="editBook"?"bg-gradient-to-r from-orange-500 to-orange-600":"bg-blue-600"} px-6 py-4 rounded-t-xl flex justify-between items-center`}>
+                <div>
+                  <h2 className="text-xl font-bold text-white">{modal==="editBook"?"แก้ไขหนังสือ":"เพิ่มหนังสือใหม่"}</h2>
+                  {modal==="editBook"&&editTarget&&<p className="text-white/80 text-sm">เลขเรียก: {editTarget.callNumber}</p>}
+                </div>
+                <button onClick={()=>{setModal(null);setEditTarget(null);setBookForm(emptyBook);}} className="text-white/80 hover:text-white text-xl">×</button>
+              </div>
+              <div className="p-6 space-y-4">
+                <InputField label="ชื่อหนังสือ" required value={bookForm.title} onChange={e=>setBookForm(f=>({...f,title:e.target.value}))}/>
+                <div className="grid md:grid-cols-2 gap-4">
+                  <InputField label="ผู้แต่ง" required value={bookForm.author} onChange={e=>setBookForm(f=>({...f,author:e.target.value}))}/>
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1">หมวดหมู่ *</label>
+                    <select value={bookForm.category} onChange={e=>setBookForm(f=>({...f,category:e.target.value}))} className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm">
+                      <option value="">เลือกหมวดหมู่</option>{cats.map(c=><option key={c} value={c}>{c}</option>)}
+                    </select>
+                  </div>
+                </div>
+                <div className="grid md:grid-cols-2 gap-4">
+                  <InputField label="ISBN" value={bookForm.isbn} onChange={e=>setBookForm(f=>({...f,isbn:e.target.value}))}/>
+                  <InputField label="จำนวน" required type="number" min="1" value={bookForm.quantity} onChange={e=>setBookForm(f=>({...f,quantity:e.target.value}))}/>
+                </div>
+                <div className="grid md:grid-cols-2 gap-4">
+                  <InputField label="สำนักพิมพ์" value={bookForm.publisher} onChange={e=>setBookForm(f=>({...f,publisher:e.target.value}))}/>
+                  <InputField label="ปีที่พิมพ์" value={bookForm.year} onChange={e=>setBookForm(f=>({...f,year:e.target.value}))}/>
+                </div>
+                <InputField label="ตำแหน่งในห้องสมุด" placeholder="เช่น A-1, B-2" value={bookForm.location} onChange={e=>setBookForm(f=>({...f,location:e.target.value}))}/>
+                {/* notBorrowable checkbox */}
+                <div className={`flex items-start gap-3 p-3 rounded-lg border-2 transition-colors cursor-pointer ${bookForm.notBorrowable?"bg-red-50 border-red-300":"bg-gray-50 border-gray-200 hover:border-gray-300"}`}
+                  onClick={()=>setBookForm(f=>({...f,notBorrowable:!f.notBorrowable}))}>
+                  <input type="checkbox" checked={bookForm.notBorrowable||false} onChange={e=>setBookForm(f=>({...f,notBorrowable:e.target.checked}))} onClick={e=>e.stopPropagation()} className="mt-0.5 w-4 h-4 accent-red-600 cursor-pointer"/>
+                  <div>
+                    <p className={`font-medium text-sm ${bookForm.notBorrowable?"text-red-700":"text-gray-700"}`}>🚫 ไม่อนุญาตให้ยืม</p>
+                    <p className={`text-xs mt-0.5 ${bookForm.notBorrowable?"text-red-600":"text-gray-500"}`}>{bookForm.notBorrowable?"หนังสือเล่มนี้จะไม่สามารถยืมได้":"เมื่อติ๊ก หนังสือเล่มนี้จะไม่สามารถยืมได้"}</p>
+                  </div>
+                </div>
+                <div className="flex gap-3 pt-2">
+                  <button onClick={()=>{setModal(null);setEditTarget(null);setBookForm(emptyBook);}} className="flex-1 px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 text-sm" disabled={loading}>ยกเลิก</button>
+                  <button onClick={modal==="editBook"?handleEditBook:handleAddBook} className={`flex-1 px-4 py-2 text-white rounded-lg disabled:opacity-50 text-sm ${modal==="editBook"?"bg-orange-600 hover:bg-orange-700":"bg-blue-600 hover:bg-blue-700"}`} disabled={loading}>{loading?"กำลังบันทึก...":modal==="editBook"?"บันทึกการแก้ไข":"เพิ่มหนังสือ"}</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Modal: Borrow */}
+        {modal==="borrow"&&editTarget&&(
+          <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+            <div className="bg-white rounded-xl shadow-2xl max-w-lg w-full">
+              <div className="bg-blue-600 px-6 py-4 rounded-t-xl flex justify-between items-center">
+                <div><h2 className="text-xl font-bold text-white">ยืมหนังสือ</h2><p className="text-blue-100 text-sm">{editTarget.title}</p></div>
+                <button onClick={()=>{setModal(null);setEditTarget(null);}} className="text-white/80 hover:text-white text-xl">×</button>
+              </div>
+              <div className="p-6 space-y-4">
+                <InputField label="ชื่อผู้ยืม" required value={borrowForm.borrowerName} onChange={e=>setBorrowForm(f=>({...f,borrowerName:e.target.value}))}/>
+                <InputField label="เบอร์โทรศัพท์" required type="tel" value={borrowForm.borrowerPhone} onChange={e=>setBorrowForm(f=>({...f,borrowerPhone:e.target.value}))}/>
+                <InputField label="อีเมล" type="email" value={borrowForm.borrowerEmail} onChange={e=>setBorrowForm(f=>({...f,borrowerEmail:e.target.value}))}/>
+                <div className="grid grid-cols-2 gap-4">
+                  <InputField label="วันที่ยืม" required type="date" value={borrowForm.borrowDate} onChange={e=>setBorrowForm(f=>({...f,borrowDate:e.target.value}))}/>
+                  <InputField label="วันที่ต้องคืน" required type="date" value={borrowForm.returnDate} onChange={e=>setBorrowForm(f=>({...f,returnDate:e.target.value}))}/>
+                </div>
+                <p className="text-sm text-blue-700 bg-blue-50 border border-blue-200 rounded p-3">หนังสือว่าง: <strong>{editTarget.available}/{editTarget.quantity} เล่ม</strong></p>
+                <div className="flex gap-3">
+                  <button onClick={()=>{setModal(null);setEditTarget(null);}} className="flex-1 px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 text-sm">ยกเลิก</button>
+                  <button onClick={handleBorrow} className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 text-sm">ยืนยันการยืม</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Modal: Edit Borrow */}
+        {modal==="editBorrow"&&editTarget&&(
+          <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+            <div className="bg-white rounded-xl shadow-2xl max-w-lg w-full">
+              <div className="bg-gradient-to-r from-orange-500 to-orange-600 px-6 py-4 rounded-t-xl flex justify-between items-center">
+                <div><h2 className="text-xl font-bold text-white">แก้ไขการยืม</h2><p className="text-orange-100 text-sm">{editTarget.bookTitle}</p></div>
+                <button onClick={()=>{setModal(null);setEditTarget(null);}} className="text-white/80 hover:text-white text-xl">×</button>
+              </div>
+              <div className="p-6 space-y-4">
+                <p className="text-sm text-yellow-800 bg-yellow-50 border border-yellow-200 rounded p-3">การแก้ไขจะไม่ส่งผลต่อสถานะหนังสือในระบบ</p>
+                <InputField label="ชื่อผู้ยืม" required value={borrowForm.borrowerName} onChange={e=>setBorrowForm(f=>({...f,borrowerName:e.target.value}))}/>
+                <InputField label="เบอร์โทรศัพท์" required type="tel" value={borrowForm.borrowerPhone} onChange={e=>setBorrowForm(f=>({...f,borrowerPhone:e.target.value}))}/>
+                <InputField label="อีเมล" type="email" value={borrowForm.borrowerEmail} onChange={e=>setBorrowForm(f=>({...f,borrowerEmail:e.target.value}))}/>
+                <div className="grid grid-cols-2 gap-4">
+                  <InputField label="วันที่ยืม" required type="date" value={borrowForm.borrowDate} onChange={e=>setBorrowForm(f=>({...f,borrowDate:e.target.value}))}/>
+                  <InputField label="วันที่ต้องคืน" required type="date" value={borrowForm.returnDate} onChange={e=>setBorrowForm(f=>({...f,returnDate:e.target.value}))}/>
+                </div>
+                <div className="flex gap-3">
+                  <button onClick={()=>{setModal(null);setEditTarget(null);}} className="flex-1 px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 text-sm" disabled={loading}>ยกเลิก</button>
+                  <button onClick={handleEditBorrow} className="flex-1 px-4 py-2 bg-orange-600 text-white rounded-lg hover:bg-orange-700 disabled:opacity-50 text-sm" disabled={loading}>{loading?"กำลังบันทึก...":"บันทึก"}</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Modal: Add/Edit Category */}
+        {(modal==="addCat"||modal==="editCat")&&(
+          <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+            <div className="bg-white rounded-xl shadow-2xl max-w-md w-full">
+              <div className={`${modal==="editCat"?"bg-gradient-to-r from-orange-500 to-orange-600":"bg-blue-600"} px-6 py-4 rounded-t-xl flex justify-between items-center`}>
+                <h2 className="text-xl font-bold text-white">{modal==="editCat"?"แก้ไขหมวดหมู่":"เพิ่มหมวดหมู่ใหม่"}</h2>
+                <button onClick={()=>{setModal(null);setEditTarget(null);setCatForm(emptyCat);}} className="text-white/80 hover:text-white text-xl">×</button>
+              </div>
+              <div className="p-6 space-y-4">
+                <InputField label="ชื่อหมวดหมู่" required placeholder="เช่น Holistic Health" value={catForm.name} onChange={e=>setCatForm(f=>({...f,name:e.target.value}))}/>
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">ตัวย่อ (2-3 ตัวอักษร) *</label>
+                  <input type="text" value={catForm.abbreviation} onChange={e=>setCatForm(f=>({...f,abbreviation:e.target.value.toUpperCase()}))} placeholder="เช่น HH" maxLength="3" className="w-full px-3 py-2 border border-gray-300 rounded-lg font-mono text-sm"/>
+                </div>
+                {modal==="editCat"&&<p className="text-sm text-yellow-800 bg-yellow-50 border border-yellow-200 rounded p-3">การแก้ไขชื่อจะอัพเดทหนังสือทั้งหมดในหมวดนี้อัตโนมัติ</p>}
+                <div className="flex gap-3">
+                  <button onClick={()=>{setModal(null);setEditTarget(null);setCatForm(emptyCat);}} className="flex-1 px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 text-sm">ยกเลิก</button>
+                  <button onClick={modal==="editCat"?handleEditCat:handleAddCat} className={`flex-1 px-4 py-2 text-white rounded-lg text-sm ${modal==="editCat"?"bg-orange-600 hover:bg-orange-700":"bg-blue-600 hover:bg-blue-700"}`}>{modal==="editCat"?"บันทึกการแก้ไข":"เพิ่มหมวดหมู่"}</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
