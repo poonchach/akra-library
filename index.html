@@ -28,20 +28,56 @@ const {useState,useEffect,useCallback,useRef}=React;
 // ── Google Apps Script backend (same GAS as worklog) ──
 const GAS_URL="https://script.google.com/macros/s/AKfycbyWWiJlQFQsT_7PY4njK5vkpzG0YT_pHqN1_mIAQ8-o3vTLREMmErDgGb4zg0kouxpJ/exec";
 
+// ✅ SAFETY v2: db.get แยก "ไม่มีข้อมูล" ออกจาก "เชื่อมต่อไม่ได้"
+//    คืน {ok:true,value} เมื่อสำเร็จ / {ok:false,error} เมื่อล้มเหลว
+//    เดิมคืน null ทั้งสองกรณี → ระบบเข้าใจผิดว่าไม่มีข้อมูล แล้วเขียนค่าว่างทับ
 const db={
   get:async k=>{
-    try{
-      const r=await fetch(`${GAS_URL}?key=${encodeURIComponent(k)}`);
-      const j=await r.json();
-      return j.ok?j.value:null;
-    }catch(e){console.error("db.get:",e);return null;}
+    for(let attempt=1;attempt<=3;attempt++){
+      try{
+        const r=await fetch(`${GAS_URL}?key=${encodeURIComponent(k)}`);
+        if(!r.ok)throw new Error("HTTP "+r.status);
+        const txt=await r.text();
+        if(txt.trim().startsWith("<"))throw new Error("ได้ HTML แทน JSON (deployment มีปัญหา)");
+        const j=JSON.parse(txt);
+        if(!j.ok)throw new Error(j.error||"GAS error");
+        return {ok:true,value:j.value};
+      }catch(e){
+        console.warn(`db.get(${k}) ครั้งที่ ${attempt}:`,e.message);
+        if(attempt===3)return {ok:false,error:e.message};
+        await new Promise(r=>setTimeout(r,700*attempt));
+      }
+    }
   },
   set:async(k,v)=>{
-    try{
-      await fetch(GAS_URL,{method:"POST",body:JSON.stringify({key:k,value:v})});
-    }catch(e){console.error("db.set:",e);}
+    for(let attempt=1;attempt<=3;attempt++){
+      try{
+        const r=await fetch(GAS_URL,{method:"POST",body:JSON.stringify({key:k,value:v})});
+        if(!r.ok)throw new Error("HTTP "+r.status);
+        const txt=await r.text();
+        if(txt.trim().startsWith("<"))throw new Error("ได้ HTML แทน JSON");
+        const j=JSON.parse(txt);
+        if(!j.ok)throw new Error(j.error||"GAS error");
+        return {ok:true};
+      }catch(e){
+        console.warn(`db.set(${k}) ครั้งที่ ${attempt}:`,e.message);
+        if(attempt===3)return {ok:false,error:e.message};
+        await new Promise(r=>setTimeout(r,700*attempt));
+      }
+    }
   }
 };
+
+// ✅ SAFETY: กันบันทึกทับด้วยข้อมูลที่ลดลงผิดปกติ
+//    คืน null = ผ่าน / string = เหตุผลที่ควรถาม user ก่อน
+function guardShrink(label,prevArr,nextArr){
+  const prev=Array.isArray(prevArr)?prevArr.length:0;
+  const next=Array.isArray(nextArr)?nextArr.length:0;
+  if(prev===0)return null;
+  if(next===0)return `กำลังจะลบ${label}ทั้งหมด ${prev} รายการ`;
+  if(next<prev*0.5)return `${label}จะลดจาก ${prev} เหลือ ${next} รายการ (ลดเกิน 50%)`;
+  return null;
+}
 
 const DEFAULT_CATS=["Personal Development","Holistic Health","Spirituality & Meditation","Energy Healing","Mindfulness","Yoga & Movement","Nutrition & Wellness","Traditional Medicine","Psychology & Mind-Body","Other"];
 const DEFAULT_ABBR={"Personal Development":"PD","Holistic Health":"HH","Spirituality & Meditation":"SM","Energy Healing":"EH","Mindfulness":"MF","Yoga & Movement":"YM","Nutrition & Wellness":"NW","Traditional Medicine":"TM","Psychology & Mind-Body":"PM","Other":"OT"};
@@ -121,19 +157,32 @@ function App(){
   useEffect(()=>{(async()=>{
     try{
       setLoadMsg("โหลดข้อมูลหนังสือ...");
-      const b=await db.get("lib_books");
+      const rb=await db.get("lib_books");
       setLoadMsg("โหลดข้อมูลการยืม...");
-      const br=await db.get("lib_borrows");
+      const rbr=await db.get("lib_borrows");
       setLoadMsg("โหลดหมวดหมู่...");
-      const c=await db.get("lib_cats");
+      const rc=await db.get("lib_cats");
 
-      const initBooks=b||[];
-      const initBorrows=br||[];
-      const initCats=c||{categories:DEFAULT_CATS,abbreviations:DEFAULT_ABBR};
+      // ✅ SAFETY: ถ้าโหลดล้มเหลว → หยุดทันที ห้ามเขียนอะไรทับ
+      const failed=[];
+      if(!rb.ok) failed.push("หนังสือ ("+rb.error+")");
+      if(!rbr.ok)failed.push("การยืม ("+rbr.error+")");
+      if(!rc.ok) failed.push("หมวดหมู่ ("+rc.error+")");
+      if(failed.length){
+        setInitError("โหลดข้อมูลไม่สำเร็จ: "+failed.join(", ")+
+          " — ระบบหยุดทำงานเพื่อป้องกันข้อมูลถูกเขียนทับ กรุณา refresh หน้าใหม่");
+        setLoaded(true);
+        return;
+      }
 
-      if(!b)await db.set("lib_books",initBooks);
-      if(!br)await db.set("lib_borrows",initBorrows);
-      if(!c)await db.set("lib_cats",initCats);
+      const initBooks   = rb.value  || [];
+      const initBorrows = rbr.value || [];
+      const initCats    = rc.value  || {categories:DEFAULT_CATS,abbreviations:DEFAULT_ABBR};
+
+      // เขียนค่าเริ่มต้นเฉพาะกรณีที่ยืนยันแล้วว่ายังไม่เคยมีข้อมูล (value === null)
+      if(rb.value===null) await db.set("lib_books",initBooks);
+      if(rbr.value===null)await db.set("lib_borrows",initBorrows);
+      if(rc.value===null) await db.set("lib_cats",initCats);
 
       setBooks(initBooks);
       setBorrows(initBorrows);
@@ -151,19 +200,58 @@ function App(){
     if(!loaded||initError)return;
     const iv=setInterval(async()=>{
       try{
-        const[b,br,c]=await Promise.all([db.get("lib_books"),db.get("lib_borrows"),db.get("lib_cats")]);
-        if(b)setBooks(b);
-        if(br)setBorrows(br);
-        if(c){setCats(c.categories||DEFAULT_CATS);setAbbrs(c.abbreviations||DEFAULT_ABBR);}
+        const[rb,rbr,rc]=await Promise.all([db.get("lib_books"),db.get("lib_borrows"),db.get("lib_cats")]);
+        // ✅ SAFETY: อัปเดตเฉพาะเมื่อโหลดสำเร็จจริง
+        if(rb.ok  && Array.isArray(rb.value)) setBooks(rb.value);
+        if(rbr.ok && Array.isArray(rbr.value))setBorrows(rbr.value);
+        if(rc.ok  && rc.value){setCats(rc.value.categories||DEFAULT_CATS);setAbbrs(rc.value.abbreviations||DEFAULT_ABBR);}
       }catch{}
     },30000);
     return()=>clearInterval(iv);
   },[loaded,initError]);
 
   // ── Save helpers ──
-  const saveBooks=useCallback(async data=>{setBooks(data);showSync("syncing");try{await db.set("lib_books",data);showSync("ok");}catch{showSync("error");}}, []);
-  const saveBorrows=useCallback(async data=>{setBorrows(data);showSync("syncing");try{await db.set("lib_borrows",data);showSync("ok");}catch{showSync("error");}}, []);
-  const saveCats=useCallback(async(newCats,newAbbrs)=>{setCats(newCats);setAbbrs(newAbbrs);showSync("syncing");try{await db.set("lib_cats",{categories:newCats,abbreviations:newAbbrs});showSync("ok");}catch{showSync("error");}}, []);
+  // ✅ SAFETY: บันทึกแบบมี guard + ตรวจผลจริง + rollback เมื่อล้มเหลว
+  const booksRef=useRef([]), borrowsRef=useRef([]);
+  useEffect(()=>{booksRef.current=books;},[books]);
+  useEffect(()=>{borrowsRef.current=borrows;},[borrows]);
+
+  const saveBooks=useCallback(async data=>{
+    const prev=booksRef.current;
+    const warn=guardShrink("หนังสือ",prev,data);
+    if(warn){
+      const ok=await showConfirm("⚠️ ตรวจพบการเปลี่ยนแปลงผิดปกติ\n\n"+warn+
+        "\n\nหากไม่ได้ตั้งใจ ให้กดยกเลิกแล้ว refresh หน้าใหม่\nยืนยันบันทึกหรือไม่?");
+      if(!ok){showSync("error");return;}
+    }
+    setBooks(data);showSync("syncing");
+    const r=await db.set("lib_books",data);
+    if(r.ok)showSync("ok");
+    else{setBooks(prev);showSync("error");
+      setDialog({type:"alert",message:"บันทึกไม่สำเร็จ: "+r.error+"\nระบบคืนค่าเดิมแล้ว กรุณาลองใหม่",onConfirm:()=>setDialog(null)});}
+  },[]);
+
+  const saveBorrows=useCallback(async data=>{
+    const prev=borrowsRef.current;
+    const warn=guardShrink("รายการยืม",prev,data);
+    if(warn){
+      const ok=await showConfirm("⚠️ ตรวจพบการเปลี่ยนแปลงผิดปกติ\n\n"+warn+"\n\nยืนยันบันทึกหรือไม่?");
+      if(!ok){showSync("error");return;}
+    }
+    setBorrows(data);showSync("syncing");
+    const r=await db.set("lib_borrows",data);
+    if(r.ok)showSync("ok");
+    else{setBorrows(prev);showSync("error");
+      setDialog({type:"alert",message:"บันทึกไม่สำเร็จ: "+r.error+"\nระบบคืนค่าเดิมแล้ว กรุณาลองใหม่",onConfirm:()=>setDialog(null)});}
+  },[]);
+
+  const saveCats=useCallback(async(newCats,newAbbrs)=>{
+    setCats(newCats);setAbbrs(newAbbrs);showSync("syncing");
+    const r=await db.set("lib_cats",{categories:newCats,abbreviations:newAbbrs});
+    if(r.ok)showSync("ok");
+    else{showSync("error");
+      setDialog({type:"alert",message:"บันทึกหมวดหมู่ไม่สำเร็จ: "+r.error,onConfirm:()=>setDialog(null)});}
+  },[]);
 
   const genCallNumber=useCallback((category,author,year,location,existingBooks,excludeId)=>{
     const catCode=abbrs[category]||"OT";
